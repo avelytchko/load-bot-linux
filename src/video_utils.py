@@ -1,16 +1,18 @@
 # pylint: disable=missing-module-docstring
 # pylint: disable=missing-function-docstring
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 import yt_dlp
 from dotenv import load_dotenv
-from logger import debug, error, info
+from logger import debug, error, info, warning
 
 load_dotenv()  # Load environment variables from .env file
 
@@ -97,6 +99,96 @@ def get_video_metadata(url):
         except (ValueError, AttributeError) as e:  # Catch specific validation errors
             debug("Invalid video URL or metadata format for %s: %s", url, e)
             return None
+
+
+# Fixed messages raised by yt-dlp's Reddit extractor (yt_dlp/extractor/reddit.py). They are the only
+# signal that tells "Reddit refused access" or "the post has no media" apart from a real failure.
+REDDIT_BLOCKED_MARKERS = (
+    "Your IP address is unable to access the Reddit API",
+    "Account authentication is required",
+    "Quarantined subreddit",
+    "Private subreddit",
+)
+REDDIT_NO_MEDIA_MARKERS = ("No media found", "No video formats found")
+
+REDDIT_MEDIA = "media"
+REDDIT_BLOCKED = "blocked"
+REDDIT_NO_MEDIA = "no_media"
+REDDIT_EXTERNAL = "external"
+REDDIT_ERROR = "error"
+# Keys a playlist entry needs from its parent to be processed on its own.
+_PARENT_INFO_KEYS = (
+    'extractor',
+    'extractor_key',
+    'webpage_url',
+    'webpage_url_basename',
+    'webpage_url_domain',
+    'original_url',
+)
+
+
+@dataclass(frozen=True)
+class RedditPost:
+    """What a Reddit link holds, decided from one metadata request."""
+
+    outcome: str
+    info: dict | None = None  # processed yt-dlp info, reused for the download
+    target_url: str | None = None  # where a link post points
+
+
+def classify_reddit_error(message: str) -> str:
+    if any(marker in message for marker in REDDIT_BLOCKED_MARKERS):
+        return REDDIT_BLOCKED
+    if any(marker in message for marker in REDDIT_NO_MEDIA_MARKERS):
+        return REDDIT_NO_MEDIA
+    return REDDIT_ERROR
+
+
+def inspect_reddit_post(url) -> RedditPost:
+    """Make the only Reddit API request for this link and classify the post.
+
+    process=False stops yt-dlp from following a link post into another site, so the bot can
+    decide what to do with it. Media posts are processed into a full info dict that
+    download_media() hands to the CLI, so the download does not ask Reddit again.
+    """
+    ydl_opts = {
+        'noplaylist': True,
+        'quiet': True,
+        'socket_timeout': METADATA_SOCKET_TIMEOUT_SEC,
+    }
+    cookies_file = get_cookies_file(url)
+    if cookies_file:
+        ydl_opts['cookiefile'] = cookies_file
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            result = ydl.extract_info(url, download=False, process=False)
+            if result.get('_type') in ('url', 'url_transparent'):
+                info("Reddit post links to another site: %s", url)
+                return RedditPost(REDDIT_EXTERNAL, target_url=result.get('url'))
+            if result.get('_type') == 'playlist':
+                # A text post with embedded Reddit videos. Like the CLI path, send the first one.
+                entries = [entry for entry in result.get('entries') or [] if entry]
+                if not entries:
+                    info("Reddit post has no media: %s", url)
+                    return RedditPost(REDDIT_NO_MEDIA)
+                result = {**{key: result[key] for key in _PARENT_INFO_KEYS if key in result}, **entries[0]}
+            processed = ydl.sanitize_info(ydl.process_ie_result(result, download=False))
+        except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError) as e:
+            outcome = classify_reddit_error(str(e))
+            if outcome == REDDIT_BLOCKED:
+                warning("Reddit refused access for %s: %s", url, e)
+            elif outcome == REDDIT_NO_MEDIA:
+                info("Reddit post has no media: %s", url)
+            else:
+                error("Reddit metadata failed for %s: %s", url, e)
+            return RedditPost(outcome)
+    return RedditPost(REDDIT_MEDIA, info=processed)
+
+
+def is_info_too_long(info_dict, max_duration_minutes=12) -> bool:
+    """Same limit as is_video_too_long_to_download(), for metadata that is already extracted."""
+    duration = (info_dict or {}).get('duration')
+    return bool(duration) and duration > max_duration_minutes * 60
 
 
 def is_video_duration_over_limits(video_path: str, max_duration: int = 720) -> bool:
@@ -315,7 +407,7 @@ def download_instagram_media(url, temp_dir):
     return result_path  # Return the result variable at the end
 
 
-def download_media(url):
+def download_media(url, info_dict=None):
     """
     Downloads a video from the specified URL using yt-dlp and saves it as an MP4 file.
 
@@ -328,6 +420,8 @@ def download_media(url):
 
     Parameters:
         url (str): The URL of the video to download.
+        info_dict (dict, optional): Already extracted yt-dlp info. When given, the CLI downloads from it
+            via --load-info-json instead of extracting the URL again (one request per Reddit link).
 
     Returns:
         str or list: The path to the downloaded video, or the list of paths to the downloaded media files
@@ -338,13 +432,20 @@ def download_media(url):
         download process. Logs the errors if debugging is enabled.
     """
     temp_dir = tempfile.mkdtemp()
+    source = [url]
+    if info_dict is not None:
+        # Kept inside temp_dir, so it is removed with the download; it is not an .mp4, so it is never sent.
+        info_path = os.path.join(temp_dir, "info.json")
+        with open(info_path, "w", encoding="utf-8") as info_file:
+            json.dump(info_dict, info_file)
+        source = ["--load-info-json", info_path]
     command = [
         "yt-dlp",  # Assuming yt-dlp is installed and in the PATH
         *get_cookies_args(url),
         "--no-progress",
         "-S",
         "vcodec:h264,fps,res,acodec:m4a",
-        url,
+        *source,
         "-o",
         os.path.join(temp_dir, "%(id)s.%(ext)s"),
     ]

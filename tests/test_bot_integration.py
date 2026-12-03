@@ -131,7 +131,7 @@ async def check():
         await main.handle_message(update('bot_health'), context)
         health.assert_awaited_once()
     with patch.object(downloads, 'is_video_too_long_to_download', return_value=False), patch.object(downloads, 'download_media', return_value=None):
-        failed_download = update('https://reddit.com/r/test/comments/123')
+        failed_download = update('https://www.tiktok.com/@user/video/123')
         await main.handle_message(failed_download, context)
         assert ('Не вдалося завантажити' if main.language == 'uk' else "Couldn't download") in failed_download.message.reply_text.call_args.args[0]
 

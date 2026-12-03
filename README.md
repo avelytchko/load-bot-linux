@@ -265,7 +265,7 @@ docker compose logs --tail=100 bot
 | No reply | Token, service logs, access allowlist; try `bot_health` in private chat |
 | Works privately, silent in a group | Disable privacy mode and re-add the bot, or make it a group admin |
 | YouTube URL ignored | Use a Shorts URL or add `**` before a full video URL |
-| Instagram or Reddit download fails | Login cookies, file mounts, expiration and available disk space |
+| Instagram or Reddit download fails | Login cookies, file mounts, expiration and available disk space. Reddit can block the server's IP even with cookies: the bot then explains this in private chats and stays silent in groups, as it does for Reddit posts without video |
 | AI does not reply | `USE_LLM`, selected provider's API key and the `ботяра, ...` prefix |
 | GPU compression fails | Intel driver support and access to `/dev/dri`; try CPU compression |
 

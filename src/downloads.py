@@ -6,15 +6,22 @@ from contextlib import ExitStack
 from telegram import Update, InputMediaPhoto, InputMediaVideo
 from telegram.error import TimedOut, NetworkError, TelegramError
 from telegram.constants import MessageEntityType
-from logger import error, debug
+from logger import error, debug, info
 from i18n import get_language
 from permissions import supported_sites
 from cleanup import cleanup
 from safe_diagnostics import exception_summary
 from video_utils import (
+    REDDIT_BLOCKED,
+    REDDIT_EXTERNAL,
+    REDDIT_MEDIA,
+    REDDIT_NO_MEDIA,
     compress_video,
     download_media,
     get_video_dimensions,
+    inspect_reddit_post,
+    is_info_too_long,
+    is_reddit_url,
     is_video_duration_over_limits,
     is_video_too_long_to_download,
 )
@@ -121,6 +128,59 @@ def is_large_file(file_path: str, max_size_mb: int = 50) -> bool:
     return os.path.exists(file_path) and (os.path.getsize(file_path) / (1024 * 1024)) > max_size_mb
 
 
+async def reply(update: Update, text: str) -> None:
+    await update.message.reply_text(text, reply_to_message_id=update.message.message_id)
+
+
+def download_failed_text() -> str:
+    return localized("Не вдалося завантажити медіа з цього посилання 😔", "Couldn't download media from this link 😔")
+
+
+async def resolve_reddit_post(update: Update, url: str):
+    """Decide a Reddit link from one metadata request.
+
+    Returns (url, info) to download, or None when the link was answered (or deliberately ignored) here.
+    Groups stay silent when Reddit refuses access or the post has no media: neither is something
+    the people in the chat can fix, and replying to every text post would be noise.
+    """
+    post = await run_blocking(inspect_reddit_post, url)
+    if post.outcome == REDDIT_MEDIA:
+        return url, post.info
+    private = update.effective_chat.type == "private"
+    if post.outcome == REDDIT_BLOCKED:
+        if private:
+            await reply(
+                update,
+                localized(
+                    "Reddit зараз блокує доступ бота, тому завантажити цей пост не вийде.",
+                    "Reddit is currently blocking the bot's access, so this post can't be downloaded.",
+                ),
+            )
+        return None
+    if post.outcome == REDDIT_NO_MEDIA:
+        if private:
+            await reply(
+                update, localized("У цьому пості Reddit немає відео.", "This Reddit post has no video to download.")
+            )
+        return None
+    if post.outcome == REDDIT_EXTERNAL:
+        target = post.target_url or ""
+        # Follow a link post only to a site the bot already supports; never into an arbitrary page.
+        if not is_reddit_url(target) and any(site in target for site in supported_sites if site != "**https://"):
+            info("Reddit post links to a supported site, downloading the target")
+            return target, None
+        await reply(
+            update,
+            localized(
+                "Цей пост Reddit веде на інший сайт, який бот не підтримує.",
+                "This Reddit post links to another site that the bot doesn't support.",
+            ),
+        )
+        return None
+    await reply(update, download_failed_text())
+    return None
+
+
 async def handle_download(update: Update) -> None:
     """Download media from a supported URL in the message and send it back to the chat."""
     throttle = False
@@ -151,7 +211,19 @@ async def handle_download(update: Update) -> None:
     url = clean_url(message_text)
     debug("Cleaned URL: %s", url)
 
-    if await run_blocking(is_video_too_long_to_download, url):
+    download_info = None
+    if is_reddit_url(url):
+        resolved = await resolve_reddit_post(update, url)
+        if resolved is None:
+            return
+        url, download_info = resolved
+
+    if download_info is not None:
+        # Reddit media reuses its metadata; asking Reddit again would double the requests per link.
+        too_long = is_info_too_long(download_info)
+    else:
+        too_long = await run_blocking(is_video_too_long_to_download, url)
+    if too_long:
         debug("Video is too long to process.")
         await update.message.reply_text(
             localized(
@@ -167,16 +239,9 @@ async def handle_download(update: Update) -> None:
         media_path = []  # Initilize empty list of media paths
         video_path = []  # Initilize empty list of video paths
         pic_path = []  # Initilize empty list of picture paths
-        return_path = await run_blocking(download_media, url, discard=cleanup)
+        return_path = await run_blocking(download_media, url, download_info, discard=cleanup)
         if not return_path:
-            await update.message.reply_text(
-                (
-                    "Не вдалося завантажити медіа з цього посилання 😔"
-                    if language == "uk"
-                    else "Couldn't download media from this link 😔"
-                ),
-                reply_to_message_id=update.message.message_id,
-            )
+            await reply(update, download_failed_text())
             return
         # Create a list of media paths
         if isinstance(return_path, list):

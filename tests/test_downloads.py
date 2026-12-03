@@ -121,7 +121,7 @@ class RepeatedCancellationTests(unittest.IsolatedAsyncioTestCase):
     async def test_download_stage(self):
         started, release, order = threading.Event(), threading.Event(), []
 
-        def download(_url):
+        def download(_url, _info=None):
             started.set()
             release.wait(5)
             order.append('downloaded')
