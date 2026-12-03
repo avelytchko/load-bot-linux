@@ -13,6 +13,8 @@ from pathlib import Path
 import yt_dlp
 from dotenv import load_dotenv
 from logger import debug, error, info, warning
+from permissions import url_on_host
+from safe_diagnostics import exception_summary
 
 load_dotenv()  # Load environment variables from .env file
 
@@ -49,7 +51,7 @@ if reddit_cookies and not os.path.exists(REDDIT_COOKIES_FILE):
 
 
 def is_reddit_url(url: str) -> bool:
-    return "reddit.com/" in url or "redd.it/" in url
+    return any(url_on_host(url, domain) for domain in ("reddit.com", "redd.it", "redditmedia.com"))
 
 
 def get_cookies_file(url: str):
@@ -116,15 +118,8 @@ REDDIT_BLOCKED = "blocked"
 REDDIT_NO_MEDIA = "no_media"
 REDDIT_EXTERNAL = "external"
 REDDIT_ERROR = "error"
-# Keys a playlist entry needs from its parent to be processed on its own.
-_PARENT_INFO_KEYS = (
-    'extractor',
-    'extractor_key',
-    'webpage_url',
-    'webpage_url_basename',
-    'webpage_url_domain',
-    'original_url',
-)
+# The URL form yt-dlp's Reddit extractor accepts; share links (/r/<sub>/s/<code>) only redirect to it.
+REDDIT_POST_URL = re.compile(r'https?://(?:\w+\.)?reddit(?:media)?\.com/(?:(?:r|user)/[^/]+/)?comments/([^/?#&]+)')
 
 
 @dataclass(frozen=True)
@@ -144,6 +139,32 @@ def classify_reddit_error(message: str) -> str:
     return REDDIT_ERROR
 
 
+def _redirect_target(result):
+    """The URL a link post or share link points to, or None for a post yt-dlp extracted itself."""
+    return (result.get('url') or '') if result.get('_type') in ('url', 'url_transparent') else None
+
+
+class _DebugOnlyLog:
+    """yt-dlp logger: its messages carry links and raw error text, so they go to DEBUG only."""
+
+    def debug(self, message):
+        debug("yt-dlp: %s", message)
+
+    warning = error = debug
+
+
+def _reddit_post(outcome, url, info_dict=None, target_url=None, exception=None):
+    # Log the post id rather than the whole link; yt-dlp's own text is at DEBUG via _DebugOnlyLog.
+    post_id = (REDDIT_POST_URL.match(url) or [None, 'share-link'])[1]
+    if outcome == REDDIT_BLOCKED:
+        warning("Reddit refused access post=%s", post_id)
+    elif outcome == REDDIT_ERROR:
+        error("Reddit metadata failed post=%s %s", post_id, exception_summary(exception))
+    else:
+        info("Reddit post=%s outcome=%s", post_id, outcome)
+    return RedditPost(outcome, info_dict, target_url)
+
+
 def inspect_reddit_post(url) -> RedditPost:
     """Make the only Reddit API request for this link and classify the post.
 
@@ -153,8 +174,10 @@ def inspect_reddit_post(url) -> RedditPost:
     """
     ydl_opts = {
         'noplaylist': True,
-        'quiet': True,
+        'logger': _DebugOnlyLog(),
         'socket_timeout': METADATA_SOCKET_TIMEOUT_SEC,
+        # A text post with several embedded videos: like the CLI path, take only the first one.
+        'playlist_items': '1',
     }
     cookies_file = get_cookies_file(url)
     if cookies_file:
@@ -162,27 +185,26 @@ def inspect_reddit_post(url) -> RedditPost:
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         try:
             result = ydl.extract_info(url, download=False, process=False)
-            if result.get('_type') in ('url', 'url_transparent'):
-                info("Reddit post links to another site: %s", url)
-                return RedditPost(REDDIT_EXTERNAL, target_url=result.get('url'))
-            if result.get('_type') == 'playlist':
-                # A text post with embedded Reddit videos. Like the CLI path, send the first one.
-                entries = [entry for entry in result.get('entries') or [] if entry]
+            target = _redirect_target(result)
+            if target and REDDIT_POST_URL.match(target):
+                # A share link resolves to the post itself: inspect that post, one hop only.
+                url = target
+                result = ydl.extract_info(url, download=False, process=False)
+                target = _redirect_target(result)
+            if target is not None:
+                # A Reddit-hosted target here is an image or gallery post: no video.
+                if is_reddit_url(target):
+                    return _reddit_post(REDDIT_NO_MEDIA, url)
+                return _reddit_post(REDDIT_EXTERNAL, url, target_url=target)
+            processed = ydl.process_ie_result(result, download=False)
+            if processed.get('_type') == 'playlist':
+                entries = processed.get('entries') or []
                 if not entries:
-                    info("Reddit post has no media: %s", url)
-                    return RedditPost(REDDIT_NO_MEDIA)
-                result = {**{key: result[key] for key in _PARENT_INFO_KEYS if key in result}, **entries[0]}
-            processed = ydl.sanitize_info(ydl.process_ie_result(result, download=False))
+                    return _reddit_post(REDDIT_NO_MEDIA, url)
+                processed = entries[0]
         except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError) as e:
-            outcome = classify_reddit_error(str(e))
-            if outcome == REDDIT_BLOCKED:
-                warning("Reddit refused access for %s: %s", url, e)
-            elif outcome == REDDIT_NO_MEDIA:
-                info("Reddit post has no media: %s", url)
-            else:
-                error("Reddit metadata failed for %s: %s", url, e)
-            return RedditPost(outcome)
-    return RedditPost(REDDIT_MEDIA, info=processed)
+            return _reddit_post(classify_reddit_error(str(e)), url, exception=e)
+    return _reddit_post(REDDIT_MEDIA, url, info_dict=ydl.sanitize_info(processed))
 
 
 def is_info_too_long(info_dict, max_duration_minutes=12) -> bool:
@@ -432,13 +454,11 @@ def download_media(url, info_dict=None):
         download process. Logs the errors if debugging is enabled.
     """
     temp_dir = tempfile.mkdtemp()
-    source = [url]
-    if info_dict is not None:
-        # Kept inside temp_dir, so it is removed with the download; it is not an .mp4, so it is never sent.
-        info_path = os.path.join(temp_dir, "info.json")
-        with open(info_path, "w", encoding="utf-8") as info_file:
-            json.dump(info_dict, info_file)
-        source = ["--load-info-json", info_path]
+    # Kept inside temp_dir, so it is removed with the download; it is not an .mp4, so it is never sent.
+    info_path = os.path.join(temp_dir, "info.json")
+    # With --load-info-json the CLI downloads from the extracted info instead of asking the site
+    # again. Only if that download fails does yt-dlp itself fall back to extracting the URL anew.
+    source = [url] if info_dict is None else ["--load-info-json", info_path]
     command = [
         "yt-dlp",  # Assuming yt-dlp is installed and in the PATH
         *get_cookies_args(url),
@@ -455,6 +475,9 @@ def download_media(url, info_dict=None):
     result_path = None  # Initialize the result variable
 
     try:
+        if info_dict is not None:
+            with open(info_path, "w", encoding="utf-8") as info_file:
+                json.dump(info_dict, info_file)
         subprocess.run(command, check=True, timeout=120, capture_output=True, text=True)
         for filename in os.listdir(temp_dir):
             if filename.endswith(".mp4"):

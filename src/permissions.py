@@ -5,6 +5,7 @@ the bot based on their Telegram usernames and chat IDs configured in environment
 
 import os
 from typing import Optional
+from urllib.parse import urlsplit
 from telegram import Update
 from i18n import get_language
 
@@ -82,3 +83,19 @@ supported_sites = [
     "x.com/",
     "youtube.com/shorts",
 ]
+
+
+def url_on_host(url: str, domain: str) -> bool:
+    """True when the URL's host is the domain or one of its subdomains (dropbox.com is not x.com)."""
+    host = urlsplit(url).hostname or ""
+    return host == domain or host.endswith("." + domain)
+
+
+def is_supported_url(url: str) -> bool:
+    """Host-and-path match against supported_sites; the ** escape hatch is for user messages only."""
+    path = urlsplit(url).path
+    for site in supported_sites:
+        domain, _, prefix = site.partition("/")
+        if not site.startswith("**") and url_on_host(url, domain) and path.startswith("/" + prefix):
+            return True
+    return False

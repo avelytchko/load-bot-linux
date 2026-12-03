@@ -1,100 +1,148 @@
-"""Reddit links: one metadata request, classified outcomes and chat-aware replies (offline)."""
+"""Reddit links: one metadata request, classified outcomes and chat-aware replies (offline).
+
+The inspection tests run yt-dlp's real Reddit and generic extractors; only their network calls are
+replaced, so a yt-dlp change in how posts are represented shows up here.
+"""
 
 import json
 import os
+import socket
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, PropertyMock, patch
 
-import yt_dlp
+from yt_dlp.extractor.generic import GenericIE
+from yt_dlp.extractor.reddit import RedditIE
+from yt_dlp.utils import ExtractorError
 
 import downloads
+import permissions
 import video_utils
 from video_utils import RedditPost
 
 POST = 'https://www.reddit.com/r/test/comments/abc123/some_title/'
+SHARE = 'https://www.reddit.com/r/test/s/AbCdEf123'
+ORIGINAL = 'https://www.reddit.com/r/other/comments/orig99/original/'
+HLS_FORMAT = {'url': 'https://v.redd.it/x/1.mp4', 'format_id': 'hls-1', 'ext': 'mp4', 'vcodec': 'h264', 'acodec': 'aac'}
 
 
-def fake_update(chat_type, text=POST):
-    message = SimpleNamespace(text=text, message_id=5, entities=None, chat=SimpleNamespace(), reply_text=AsyncMock())
-    return SimpleNamespace(message=message, effective_chat=SimpleNamespace(type=chat_type, id=1))
+def listing(url, **fields):
+    return [
+        {'data': {'children': [{'data': {'url': url, 'title': 'T', 'author': 'a', 'subreddit': 'test', **fields}}]}}
+    ]
 
 
-class FakeYDL:
-    """Stands in for yt_dlp.YoutubeDL: returns a canned extraction or raises a canned error."""
-
-    calls = []
-
-    def __init__(self, options, outcome):
-        self.options = options
-        self.outcome = outcome
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def extract_info(self, url, download, process):
-        FakeYDL.calls.append(('extract', url, download, process))
-        if isinstance(self.outcome, BaseException):
-            raise self.outcome
-        return self.outcome
-
-    def process_ie_result(self, result, download):
-        FakeYDL.calls.append(('process', result, download))
-        return {**result, 'requested_formats': ['best']}
-
-    @staticmethod
-    def sanitize_info(info):
-        return info
+def video_listing(duration=30):
+    video = {'fallback_url': 'https://v.redd.it/vid1/DASH_720.mp4', 'duration': duration, 'height': 720, 'width': 1280}
+    return listing('https://v.redd.it/vid1', secure_media={'reddit_video': video})
 
 
-def inspect_with(outcome):
-    FakeYDL.calls = []
-    with patch.object(video_utils.yt_dlp, 'YoutubeDL', lambda options: FakeYDL(options, outcome)):
-        return video_utils.inspect_reddit_post(POST)
+def no_network(*_args, **_kwargs):
+    raise AssertionError('test tried to open a network connection')
+
+
+def inspect(url, posts, logged_in=False):
+    """Run inspect_reddit_post with RedditIE answering from `posts` (post id -> listing or exception)."""
+
+    def download_json(_ie, api_url, video_id, **_kwargs):
+        answer = posts[video_id]
+        if isinstance(answer, Exception):
+            raise answer
+        assert api_url.endswith(f'/comments/{video_id}/.json'), api_url
+        return answer
+
+    with (
+        patch.object(socket.socket, 'connect', no_network),
+        patch.object(RedditIE, '_real_initialize', lambda _ie: None),
+        patch.object(RedditIE, '_request_webpage', lambda *_args, **_kwargs: None),
+        patch.object(RedditIE, '_download_json', download_json),
+        patch.object(RedditIE, '_is_logged_in', new_callable=PropertyMock, return_value=logged_in),
+        patch.object(RedditIE, '_extract_m3u8_formats_and_subtitles', lambda *_a, **_k: ([dict(HLS_FORMAT)], {})),
+        patch.object(RedditIE, '_extract_mpd_formats_and_subtitles', lambda *_a, **_k: ([], {})),
+        patch.object(
+            RedditIE, '_extract_m3u8_formats', lambda _ie, hls_url, *_a, **_k: [{**HLS_FORMAT, 'url': hls_url}]
+        ),
+        # A share link has no API form: the generic extractor follows its redirect to the post.
+        patch.object(
+            GenericIE, '_request_webpage', lambda *_a, **_k: SimpleNamespace(url=POST, headers={}, status=200)
+        ),
+    ):
+        return video_utils.inspect_reddit_post(url)
+
+
+def blocked_api():
+    return ExtractorError('Failed to parse JSON', cause=json.JSONDecodeError('Expecting value', '<html>', 0))
 
 
 class InspectRedditPostTests(unittest.TestCase):
-    def test_blocked_and_no_media_errors_are_classified_from_fixed_extractor_messages(self):
-        for message, outcome in (
-            ('ERROR: [Reddit] abc123: Your IP address is unable to access the Reddit API', 'blocked'),
-            ('ERROR: [Reddit] abc123: Account authentication is required. Use --cookies', 'blocked'),
-            ('ERROR: [Reddit] abc123: Private subreddit; an account that has been approved is required', 'blocked'),
-            ('ERROR: [Reddit] abc123: No media found', 'no_media'),
-            ('ERROR: [Reddit] abc123: HTTP Error 500: Internal Server Error', 'error'),
+    def test_reddit_video_is_media_with_its_duration(self):
+        post = inspect(POST, {'abc123': video_listing()})
+        self.assertEqual(post.outcome, 'media')
+        self.assertEqual((post.info['id'], post.info['duration']), ('vid1', 30))
+        self.assertIn('format_id', post.info)  # formats were already chosen, the CLI only downloads
+
+    def test_text_post_with_embedded_videos_keeps_only_the_first(self):
+        media = {
+            name: {'id': name, 'e': 'RedditVideo', 'hlsUrl': f'https://v.redd.it/{name}/HLS.m3u8'}
+            for name in ('v1', 'v2')
+        }
+        post = inspect(POST, {'abc123': listing(POST, media_metadata=media)})
+        self.assertEqual(post.outcome, 'media')
+        self.assertEqual((post.info['id'], post.info['webpage_url']), ('v1', POST))
+        self.assertEqual(post.info['extractor_key'], 'Reddit')
+
+    def test_posts_without_video_are_no_media(self):
+        for name, url in (
+            ('text', POST),
+            ('image', 'https://i.redd.it/xyz.jpeg'),
+            ('gallery', 'https://www.reddit.com/gallery/abc123'),
         ):
-            with self.subTest(outcome=outcome, message=message):
-                post = inspect_with(yt_dlp.utils.DownloadError(message))
-                self.assertEqual(post.outcome, outcome)
-                self.assertIsNone(post.info)
+            with self.subTest(name):
+                self.assertEqual(inspect(POST, {'abc123': listing(url)}), RedditPost('no_media'))
 
-    def test_metadata_is_requested_once_without_following_link_posts(self):
-        post = inspect_with({'_type': 'url_transparent', 'url': 'https://news.example/article', 'id': 'abc123'})
-        self.assertEqual(post, RedditPost('external', target_url='https://news.example/article'))
-        self.assertEqual(FakeYDL.calls, [('extract', POST, False, False)])
+    def test_link_posts_keep_their_target(self):
+        for target in ('https://www.dropbox.com/s/abc/x.com/file.mp4', 'https://www.youtube.com/shorts/xyz'):
+            with self.subTest(target):
+                self.assertEqual(inspect(POST, {'abc123': listing(target)}), RedditPost('external', target_url=target))
 
-    def test_reddit_video_is_processed_for_reuse(self):
-        post = inspect_with({'id': 'abc123', 'title': 't', 'duration': 30, 'formats': [{'url': 'u'}]})
-        self.assertEqual(post.outcome, 'media')
-        self.assertEqual(post.info['duration'], 30)
-        self.assertEqual([call[0] for call in FakeYDL.calls], ['extract', 'process'])
+    def test_share_link_and_crosspost_are_inspected_as_the_post_they_point_to(self):
+        self.assertEqual(inspect(SHARE, {'abc123': video_listing()}).outcome, 'media')
+        self.assertEqual(inspect(POST, {'abc123': listing(ORIGINAL), 'orig99': video_listing()}).outcome, 'media')
 
-    def test_embedded_video_playlist_uses_first_entry_with_parent_keys(self):
-        post = inspect_with(
-            {
-                '_type': 'playlist',
-                'extractor': 'Reddit',
-                'webpage_url': POST,
-                'entries': [None, {'id': 'v1', 'title': 't', 'formats': [{'url': 'u'}]}, {'id': 'v2'}],
-            }
-        )
-        self.assertEqual(post.outcome, 'media')
-        self.assertEqual((post.info['id'], post.info['extractor'], post.info['webpage_url']), ('v1', 'Reddit', POST))
+    def test_redirects_are_followed_only_once(self):
+        # After one hop, another Reddit target is not followed again (and is not "another site").
+        loop = {'abc123': listing(ORIGINAL), 'orig99': listing(POST)}
+        self.assertEqual(inspect(POST, loop), RedditPost('no_media'))
 
-    def test_empty_playlist_is_no_media(self):
-        self.assertEqual(inspect_with({'_type': 'playlist', 'entries': []}).outcome, 'no_media')
+    def test_access_refusals_are_blocked(self):
+        quarantined = {'error': 403, 'reason': 'quarantined'}
+        for logged_in, answer in ((True, blocked_api()), (False, blocked_api()), (False, quarantined)):
+            with self.subTest(logged_in=logged_in, answer=answer):
+                self.assertEqual(inspect(POST, {'abc123': answer}, logged_in), RedditPost('blocked'))
+
+    def test_other_errors_are_logged_without_the_link_or_error_text(self):
+        failure = ExtractorError('HTTP Error 500 at https://www.reddit.com/r/test/comments/abc123/secret/')
+        with self.assertLogs('logger', 'INFO') as logs:
+            self.assertEqual(inspect(POST, {'abc123': failure}), RedditPost('error'))
+        self.assertTrue(any('post=abc123' in line for line in logs.output))
+        self.assertFalse(any('reddit.com' in line or 'HTTP Error' in line for line in logs.output))
+
+
+class SupportedUrlTests(unittest.TestCase):
+    def test_hosts_are_matched_by_name_not_substring(self):
+        for url, supported in (
+            ('https://x.com/user/status/1', True),
+            ('https://mobile.x.com/user/status/1', True),
+            ('https://www.youtube.com/shorts/xyz', True),
+            ('https://www.youtube.com/watch?v=xyz', False),
+            ('https://www.dropbox.com/s/abc/file.mp4', False),
+            ('https://evil.example/?u=https://x.com/', False),
+            ('https://notreddit.com/r/test/comments/abc123/', False),
+        ):
+            with self.subTest(url):
+                self.assertEqual(permissions.is_supported_url(url), supported)
+        self.assertTrue(video_utils.is_reddit_url('https://i.redd.it/xyz.jpeg'))
+        self.assertFalse(video_utils.is_reddit_url('https://notreddit.com/r/test/'))
 
 
 class DownloadFromInfoTests(unittest.TestCase):
@@ -121,23 +169,28 @@ class DownloadFromInfoTests(unittest.TestCase):
         self.assertFalse(video_utils.is_info_too_long({}))
 
 
+def fake_update(chat_type, text=POST):
+    message = SimpleNamespace(text=text, message_id=5, entities=None, chat=SimpleNamespace(), reply_text=AsyncMock())
+    return SimpleNamespace(message=message, effective_chat=SimpleNamespace(type=chat_type, id=1))
+
+
 class RedditRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def route(self, post, chat_type='group', text=POST):
         update = fake_update(chat_type, text)
         with (
-            patch.object(downloads, 'inspect_reddit_post', return_value=post) as inspect,
+            patch.object(downloads, 'inspect_reddit_post', return_value=post) as inspected,
             patch.object(downloads, 'is_video_too_long_to_download', return_value=False) as metadata,
             patch.object(downloads, 'download_media', return_value=None) as download,
         ):
             await downloads.handle_download(update)
-        return update.message.reply_text, inspect, metadata, download
+        return update.message.reply_text, inspected, metadata, download
 
     async def test_blocked_and_no_media_are_silent_in_groups(self):
         for outcome in ('blocked', 'no_media'):
             with self.subTest(outcome=outcome):
-                replies, inspect, metadata, download = await self.route(RedditPost(outcome))
+                replies, inspected, metadata, download = await self.route(RedditPost(outcome))
                 replies.assert_not_awaited()
-                inspect.assert_called_once_with(POST)
+                inspected.assert_called_once_with(POST)
                 metadata.assert_not_called()
                 download.assert_not_called()
 
@@ -155,8 +208,8 @@ class RedditRoutingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_media_downloads_once_from_extracted_info(self):
         info = {'id': 'abc123', 'duration': 30}
-        _, inspect, metadata, download = await self.route(RedditPost('media', info=info))
-        inspect.assert_called_once()
+        _, inspected, metadata, download = await self.route(RedditPost('media', info=info))
+        inspected.assert_called_once()
         metadata.assert_not_called()
         download.assert_called_once_with(POST, info)
 
@@ -168,7 +221,7 @@ class RedditRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_link_to_unsupported_site_replies_even_in_groups(self):
         for language, expected in (('uk', 'веде на інший сайт'), ('en', 'links to another site')):
             with self.subTest(language=language), patch.object(downloads, 'language', language):
-                post = RedditPost('external', target_url='https://news.example/article')
+                post = RedditPost('external', target_url='https://www.dropbox.com/s/abc/x.com/file.mp4')
                 replies, _, metadata, download = await self.route(post)
                 self.assertIn(expected, replies.await_args.args[0])
                 metadata.assert_not_called()
@@ -181,17 +234,16 @@ class RedditRoutingTests(unittest.IsolatedAsyncioTestCase):
         download.assert_called_once_with(target, None)
 
     async def test_other_metadata_errors_reply_with_the_generic_failure(self):
-        replies, _, _, download = await self.route(RedditPost('error'))
-        self.assertIn(
-            'Не вдалося завантажити' if downloads.language == 'uk' else "Couldn't download", replies.await_args.args[0]
-        )
+        with patch.object(downloads, 'language', 'en'):
+            replies, _, _, download = await self.route(RedditPost('error'))
+        self.assertIn("Couldn't download", replies.await_args.args[0])
         download.assert_not_called()
 
     async def test_non_reddit_links_keep_the_previous_flow(self):
-        replies, inspect, metadata, download = await self.route(
+        replies, inspected, metadata, download = await self.route(
             RedditPost('media'), text='https://www.tiktok.com/@u/video/1'
         )
-        inspect.assert_not_called()
+        inspected.assert_not_called()
         metadata.assert_called_once()
         download.assert_called_once_with('https://www.tiktok.com/@u/video/1', None)
         replies.assert_awaited()  # download_media returned None: generic failure, as before

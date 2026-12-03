@@ -8,7 +8,7 @@ from telegram.error import TimedOut, NetworkError, TelegramError
 from telegram.constants import MessageEntityType
 from logger import error, debug, info
 from i18n import get_language
-from permissions import supported_sites
+from permissions import is_supported_url, supported_sites
 from cleanup import cleanup
 from safe_diagnostics import exception_summary
 from video_utils import (
@@ -136,48 +136,41 @@ def download_failed_text() -> str:
     return localized("Не вдалося завантажити медіа з цього посилання 😔", "Couldn't download media from this link 😔")
 
 
+# Outcome -> (silent in groups, uk, en). Groups stay silent when Reddit refuses access or the post has
+# no video: nobody in the chat can fix either, and replying to every text post would be noise.
+REDDIT_REPLIES = {
+    REDDIT_BLOCKED: (
+        True,
+        "Reddit зараз блокує доступ бота, тому завантажити цей пост не вийде.",
+        "Reddit is currently blocking the bot's access, so this post can't be downloaded.",
+    ),
+    REDDIT_NO_MEDIA: (True, "У цьому пості Reddit немає відео.", "This Reddit post has no video to download."),
+    REDDIT_EXTERNAL: (
+        False,
+        "Цей пост Reddit веде на інший сайт, який бот не підтримує.",
+        "This Reddit post links to another site that the bot doesn't support.",
+    ),
+}
+
+
 async def resolve_reddit_post(update: Update, url: str):
     """Decide a Reddit link from one metadata request.
 
     Returns (url, info) to download, or None when the link was answered (or deliberately ignored) here.
-    Groups stay silent when Reddit refuses access or the post has no media: neither is something
-    the people in the chat can fix, and replying to every text post would be noise.
     """
     post = await run_blocking(inspect_reddit_post, url)
     if post.outcome == REDDIT_MEDIA:
         return url, post.info
-    private = update.effective_chat.type == "private"
-    if post.outcome == REDDIT_BLOCKED:
-        if private:
-            await reply(
-                update,
-                localized(
-                    "Reddit зараз блокує доступ бота, тому завантажити цей пост не вийде.",
-                    "Reddit is currently blocking the bot's access, so this post can't be downloaded.",
-                ),
-            )
+    # Follow a link post only to a site the bot already supports; never into an arbitrary page.
+    if post.outcome == REDDIT_EXTERNAL and is_supported_url(post.target_url):
+        info("Reddit post links to a supported site, downloading the target")
+        return post.target_url, None
+    if post.outcome not in REDDIT_REPLIES:
+        await reply(update, download_failed_text())
         return None
-    if post.outcome == REDDIT_NO_MEDIA:
-        if private:
-            await reply(
-                update, localized("У цьому пості Reddit немає відео.", "This Reddit post has no video to download.")
-            )
-        return None
-    if post.outcome == REDDIT_EXTERNAL:
-        target = post.target_url or ""
-        # Follow a link post only to a site the bot already supports; never into an arbitrary page.
-        if not is_reddit_url(target) and any(site in target for site in supported_sites if site != "**https://"):
-            info("Reddit post links to a supported site, downloading the target")
-            return target, None
-        await reply(
-            update,
-            localized(
-                "Цей пост Reddit веде на інший сайт, який бот не підтримує.",
-                "This Reddit post links to another site that the bot doesn't support.",
-            ),
-        )
-        return None
-    await reply(update, download_failed_text())
+    silent_in_groups, uk, en = REDDIT_REPLIES[post.outcome]
+    if update.effective_chat.type == "private" or not silent_in_groups:
+        await reply(update, localized(uk, en))
     return None
 
 
